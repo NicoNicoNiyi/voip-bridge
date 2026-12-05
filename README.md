@@ -2,6 +2,15 @@
 
 PSTN-to-SIP bridge using a Conexant CX93010 voice modem such as the RD02-D400. It sends and receives audio through the modem's USB serial interface, registers a SIP endpoint, and bridges one analog line to one SIP call.
 
+## Improvements over the upstream project
+
+This TS-466C / RD02-D400 deployment adds and adapts the upstream gateway in several areas:
+
+- **Incoming caller ID:** enables formatted modem caller-ID reports and applies the verified RD02-D400 F10574 RAM patch so the calling number can be forwarded to the iPad SIP client.
+- **Ring and caller-release detection:** after a ring, samples the CPE line with `AT-TRV`. For the tested setup, an idle reading within `49.68 V ± 0.15 V` confirms release and clears the incoming-call state. The observed `49.21 V` call level is used for diagnostics. These voltage values are specific to the tested CPE and modem setup.
+- **USB hotplug recovery:** a host-side service watches the RD02 USB identity and enumeration. On removal it stops the existing `voice-fxo` container to release the stale serial handle, then starts it when the same modem returns on `/dev/ttyACM0`. The gateway re-registers with Asterisk after startup.
+- **Call and serial fault fixes:** separates root runtime modules from the legacy debug launcher, synchronizes modem AT transactions with PCM and ring events, recovers from persistent serial I/O faults, and cleans up SIP and modem call state on call termination. The TS-466C dialplan adds outbound mobile and terminated short or fixed-line number handling.
+
 ## Call path
 
 When the RD02-D400 is connected to a router's RJ11 telephone port, the router handles the mobile network and analog telephone interface. The modem handles hook state, caller ID and audio. `pstnxsip.py` coordinates the line and SIP call.
