@@ -121,6 +121,8 @@ The `asterisk/` directory contains legacy sample `chan_sip` configuration for As
 
 ## Credits and upstream setup
 
+This project is based on [ebrooly/pstnxsip](https://github.com/ebrooly/pstnxsip), originally authored by Aydin Parin. It retains the upstream GNU General Public License v3.0. Thanks to Aydin Parin and the upstream contributors for the original PSTN-to-SIP gateway.
+
 - Armbian images for Amlogic devices: [ophub/amlogic-s9xxx-armbian](https://github.com/ophub/amlogic-s9xxx-armbian/releases).
 - Original Asterisk installer reference: [kolosek/asterisk.sh](https://gist.github.com/kolosek/d014b4a4c3b1917e61c40f70067796ec).
 - Related SIP implementation: [tayler6000/pyVoIP](https://github.com/tayler6000/pyVoIP).
