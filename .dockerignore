@@ -1,0 +1,9 @@
+*
+!Dockerfile
+!requirements.txt
+!common.py
+!ip_phone.py
+!line.py
+!pstnxsip.py
+!dial.wav
+!ringback.wav

@@ -1,0 +1,9 @@
+; Full deployment config is extensions.ts466c.conf, including iPad outbound routes.
+[from-fxo]
+exten => 1002,1,NoOp(Cellular incoming call)
+ ; Optional Caller ID mapping; enable after testing on the PBX.
+ ; same => n,Set(FXO_CID=${CALLERID(name)})
+ ; same => n,ExecIf(${REGEX("^[+]?[0-9]{5,20}$" ${FXO_CID})}?Set(CALLERID(num)=${FXO_CID}))
+ same => n,Set(DENOISE(rx)=on)
+ same => n,Dial(PJSIP/1002,85)
+ same => n,Hangup()

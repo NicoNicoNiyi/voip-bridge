@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.env
+fxo.secret
+.pstnxsip-profile
+*.log

@@ -1,0 +1,24 @@
+services:
+  voice-fxo:
+    build: .
+    image: voice-fxo:local
+    network_mode: host
+    read_only: true
+    devices:
+      - "${FXO_MODEM_DEVICE:-/dev/ttyACM0}:/dev/ttyACM0"
+    environment:
+      PSTNXSIP_PROFILE: ts466c
+      PSTNXSIP_NAS_IP: "${PSTNXSIP_NAS_IP:-192.168.110.88}"
+      PSTNXSIP_SECRET_FILE: /run/secrets/fxo_sip_password
+    secrets:
+      - fxo_sip_password
+    stop_grace_period: 45s
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+secrets:
+  fxo_sip_password:
+    file: "${FXO_SECRET_FILE:-./fxo.secret}"

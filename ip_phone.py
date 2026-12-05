@@ -14,6 +14,7 @@ import socket
 import select
 import audioop
 import re
+import struct
 
 __all__ = [
 	'SIPMessage',
@@ -33,6 +34,7 @@ SIP_RESPONSE = 2
 
 # RTP parameters
 RTP_PACKET_MAX_SIZE = 1440
+RTP_HEADER_SIZE = 12
 
 # RTP codecs Enum
 PCMU = 0
@@ -41,6 +43,33 @@ EVENT = 101
 rtp_maps: Dict = {PCMU: ['PCMU', 8000, 1],
 				PCMA: ['PCMA', 8000, 1],
 				EVENT: ['telephone-event', 8000, 1]}
+
+
+def parse_rtp_packet(packet: bytes):
+	"""Return (payload_type, marker, payload), or None for a malformed packet."""
+	if len(packet) < RTP_HEADER_SIZE:
+		return None
+	first, second = packet[0], packet[1]
+	if first >> 6 != 2:
+		return None
+	cc = first & 0x0F
+	header_end = RTP_HEADER_SIZE + (cc * 4)
+	if len(packet) < header_end:
+		return None
+	if first & 0x10:
+		if len(packet) < header_end + 4:
+			return None
+		extension_length = int.from_bytes(packet[header_end + 2:header_end + 4], 'big') * 4
+		header_end += 4 + extension_length
+		if len(packet) < header_end:
+			return None
+	payload_end = len(packet)
+	if first & 0x20:
+		padding = packet[-1]
+		if padding == 0 or padding > payload_end - header_end:
+			return None
+		payload_end -= padding
+	return second & 0x7F, bool(second & 0x80), packet[header_end:payload_end]
 
 # SIP Message Enum
 SS_TRYING = 100
@@ -57,10 +86,12 @@ SS_REQUEST_TIMEOUT = 408
 SS_TEMPORARILY_UNAVAILABLE = 480
 SS_CALL_OR_TRANSACTION_DOESNT_EXIST = 481
 SS_BUSY_HERE = 486
+SS_NOT_ACCEPTABLE_HERE = 488
 SS_REQUEST_TERMINATED = 487
 SS_INTERNAL_SERVER_ERROR = 500
 SS_NOT_IMPLEMENTED = 501
 SS_SERVICE_UNAVAILABLE = 503
+SS_INTERVAL_TOO_BRIEF = 423
 SS_DECLINE = 603
 SS_UNKNOWN = 999
 sip_status: Dict = { SS_TRYING: 'Trying',
@@ -77,6 +108,7 @@ sip_status: Dict = { SS_TRYING: 'Trying',
 					SS_TEMPORARILY_UNAVAILABLE: 'Temporarily Unavailable',
 					SS_CALL_OR_TRANSACTION_DOESNT_EXIST: 'Call/Transaction Does Not Exist',
 					SS_BUSY_HERE: 'Busy Here',
+					SS_NOT_ACCEPTABLE_HERE: 'Not Acceptable Here',
 					SS_REQUEST_TERMINATED: 'Request Terminated',
 					SS_INTERNAL_SERVER_ERROR: 'Internal Server Error',
 					SS_NOT_IMPLEMENTED: 'Not Implemented',
@@ -94,60 +126,86 @@ class SIPMessage:
 		self.headers: Dict[str, Any] = {}
 		self.body: Dict[str, Any] = {}
 		self.authentication: Dict[str, str] = {}
-		self.auth_match = re.compile('(\w+)=("[^",]+"|[^ \t,]+)')
+		self.auth_match = re.compile(r'(\w+)=("[^",]+"|[^ \t,]+)')
+		self.rtp_maps = dict(rtp_maps)
 		self.parse(data)
 
 	def parse(self, data: bytes) -> None:
-
-		headers = []
-		body = []
-		if (data.find(b'\r\n\r\n') < 0):  # Unknown or corrupt SIP Message
+		separator = data.find(b'\r\n\r\n')
+		if separator < 0:
+			return
+		header_block = data[:separator]
+		body = data[separator + 4:]
+		lines = header_block.split(b'\r\n')
+		self.heading = lines[0]
+		try:
+			start_line = self.heading.decode('utf-8').split()
+			if len(start_line) < 2:
+				return
+			if start_line[0].upper() in SIPMethods:
+				if len(start_line) < 3:
+					return
+				self.msg_type = SIP_REQUEST
+				self.method = start_line[0].upper()
+				self.version = start_line[2]
+			else:
+				self.msg_type = SIP_RESPONSE
+				self.version = start_line[0]
+				status = int(start_line[1])
+				self.status = status if 100 <= status <= 699 else SS_UNKNOWN
+		except (UnicodeDecodeError, ValueError):
 			self.msg_type = None
 			return
-
-		if (len(data) > (data.find(b'\r\n\r\n') + 4)):  # chek if body exist
-			headers, body = data.split(b'\r\n\r\n')
-		else:
-			headers = data.split(b'\r\n\r\n')[0]
-	
-		headers_raw = headers.split(b'\r\n')
-		self.heading = headers_raw.pop(0)
-		check = str(self.heading.split(b' ')[0], 'utf8')
-		if (check in SIPMethods):
-			self.msg_type = SIP_REQUEST
-			self.version = str(self.heading.split(b' ')[2], 'utf8')
-			self.method = str(self.heading.split(b' ')[0], 'utf8')
-		else:
-			self.msg_type = SIP_RESPONSE
-			self.version = str(self.heading.split(b' ')[0], 'utf8')
-			self.status = SS_UNKNOWN
-			status = int(self.heading.split(b' ')[1])
-			if (status in sip_status):
-					self.status = status
-
-		if (self.version not in SIPCompatibleVersions):
+		if self.version not in SIPCompatibleVersions:
+			self.msg_type = None
 			return
-
-		for h in headers_raw:
-			s = str(h, 'utf8').split(': ')
-			self.parse_header(s[0], s[1])
-
-		if ('Content-Encoding' in self.headers):
-			error(':SIP.parse: Error! Unable to parse encoded content.')
-			msg.msg_type = None
-			return
-
-		if (len(body) > 0):
-			if (self.headers['Content-Type'] != 'application/sdp'):  # Referenced RFC 4566 July 2006
-				self.body = body
+		for raw_header in lines[1:]:
+			if b':' not in raw_header:
+				self.msg_type = None
 				return
-			body_raw = body.split(b'\r\n')
-			for x in body_raw:
-				i = str(x, 'utf8').split('=')
-				if (i != ['']):
-					self.parse_body(i[0], i[1])
+			name, value = raw_header.split(b':', 1)
+			try:
+				self.parse_header(name.decode('ascii', errors='replace').strip(),
+					value.decode('utf-8', errors='replace').strip())
+			except (ValueError, IndexError, KeyError):
+				self.msg_type = None
+				return
+		if not all(key in self.headers for key in ('Call-ID', 'CSeq', 'From', 'To', 'Via')):
+			self.msg_type = None
+			return
+		if 'Content-Length' in self.headers:
+			content_length = self.headers['Content-Length']
+			if content_length < 0 or len(body) < content_length:
+				self.msg_type = None
+				return
+			body = body[:content_length]
+		if not body:
+			return
+		content_type = self.headers.get('Content-Type', '').split(';', 1)[0].lower()
+		if content_type != 'application/sdp':
+			self.body = body
+			return
+		for raw_line in body.split(b'\r\n'):
+			if b'=' not in raw_line:
+				continue
+			name, value = raw_line.split(b'=', 1)
+			try:
+				self.parse_body(name.decode('ascii', errors='replace'),
+					value.decode('utf-8', errors='replace'))
+			except (ValueError, IndexError, TypeError):
+				self.msg_type = None
+				return
 
 	def parse_header(self, header: str, data: str) -> None:
+		header = {
+			'via': 'Via', 'record-route': 'Record-Route', 'route': 'Route',
+			'from': 'From', 'to': 'To', 'call-id': 'Call-ID', 'cseq': 'CSeq',
+			'contact': 'Contact', 'content-length': 'Content-Length',
+			'content-type': 'Content-Type', 'www-authenticate': 'WWW-Authenticate',
+			'proxy-authenticate': 'Proxy-Authenticate', 'authorization': 'Authorization',
+			'proxy-authorization': 'Proxy-Authorization', 'min-expires': 'Min-Expires',
+			'expires': 'Expires', 'allow': 'Allow', 'supported': 'Supported',
+		}.get(header.lower(), header)
 		if (header == 'Via'):
 			if ('Via' not in self.headers):
 				self.headers['Via'] = []
@@ -210,67 +268,49 @@ class SIPMessage:
 			self.headers[header] = data
 
 	def parse_body(self, header: str, data: str) -> None:
-		if (header == 'v'):  # SDP 5.1 Version
-			self.body[header] = int(data)
-		elif (header == 'o'):  # SDP 5.2 Origin, o=<username> <sess-id> <sess-version> <nettype> <addrtype> <unicast-address> # noqa: E501
-			d = data.split(' ')
-			self.body[header] = {'username': d[0], 'id': d[1], 'version': d[2], 'network_type': d[3], 'address_type': d[4], 'address': d[5] }
-		elif (header == 's'):  # SDP 5.3 Session Name, s=<session name>
-			self.body[header] = data
-		elif (header == 'i'):  # SDP 5.4 Session Information, i=<session-description>
-			self.body[header] = data
-		elif (header == 'u'):  # SDP 5.5, URI u=<uri>
-			self.body[header] = data
-		elif ((header == 'e') or (header == 'p')):  # SDP 5.6 Email Address and Phone Number of person responsible for the conference, e=<email-address> p=<phone-number>
-			self.body[header] = data
-		elif (header == 'c'):  # SDP 5.7 Connection Data, c=<nettype> <addrtype> <connection-address>
-			d = data.split(' ')
-			self.body[header] = {'network_type': d[0], 'address_type': d[1], 'address': d[2]}
-		elif (header == 'b'):  # SDP 5.8 Bandwidth b=<bwtype>:<bandwidth>
-			d = data.split(':')
-			self.body[header] = {'type': d[0], 'bandwidth': d[1]}
-		elif (header == 't'):  # SDP 5.9 Timing t=<start-time> <stop-time>
-			d = data.split(' ')
-			self.body[header] = {'start': d[0], 'stop': d[1]}
-		elif (header == 'r'):  # SDP 5.10 Repeat Times r=<repeat interval> <active duration> <offsets from start-time> # noqa: E501
-			d = data.split(' ')
-			self.body[header] = {'repeat': d[0], 'duration': d[1], 'offset1': d[2], 'offset2': d[3]}
-		elif (header == 'z'):  # SDP 5.11 Time Zones z=<adjustment time> <offset> <adjustment time> <offset> .... Used for change in timezones such as day light savings time.
-			d = data.split()
-			amount = len(d) / 2
-			self.body[header] = {}
-			for x in range(int(amount)):
-				self.body[header]['adjustment-time' + str(x)] = d[x * 2]
-				self.body[header]['offset' + str(x)] = d[x * 2 + 1]
-		elif (header == 'k'):  # SDP 5.12 Encryption Keys k=<method> k=<method>:<encryption key>
-			if (':' in data):
-				d = data.split(':')
-				self.body[header] = {'method': d[0], 'key': d[1]}
-			else:
-				self.body[header] = {'method': d}
-		elif (header == 'm'):  # SDP 5.14 Media Descriptions m=<media> <port>/<number of ports> <proto> <fmt> ... // exp: m=audio 18754 RTP/AVP 8 0 101
-			d = data.split(' ')
-			port = d[1]
-			count = 1
-			methods = d[3:]
-			self.body['m'] = {'type': d[0], 'port': int(port), 'port_count': count, 'protocol': d[2], 'methods': methods}
-		elif (header == 'a'):
-			if ('a' not in self.body):
-				self.body['a'] = []
-			if (':' in data):
-				d = data.split(':')
-				attribute = d[0]
-				value = d[1]
-				if (attribute == 'rtpmap'):
-					r = value.split(' ')
-					b = r[1].split('/')
-					if (b[0] == 'telephone-event'):
-						if (int(r[0]) not in rtp_maps):
-							rtp_maps[int(r[0])] = ['telephone-event', int(b[1]), 1]
-			else:
-				attribute = data
-				value = None
-			self.body['a'].append({'attribute': attribute, 'value': value})
+		if header == 'c':
+			parts = data.split()
+			if len(parts) >= 3:
+				self.body['c'] = {
+					'network_type': parts[0],
+					'address_type': parts[1],
+					'address': parts[2].split('/')[0],
+				}
+		elif header == 'm':
+			parts = data.split()
+			if len(parts) >= 4 and parts[0].lower() == 'audio':
+				self.body['m'] = {
+					'type': parts[0],
+					'port': int(parts[1].split('/')[0]),
+					'port_count': 1,
+					'protocol': parts[2],
+					'methods': parts[3:],
+				}
+		elif header == 'a':
+			attribute, separator, value = data.partition(':')
+			self.body.setdefault('a', []).append({
+				'attribute': attribute,
+				'value': value if separator else None,
+			})
+			if attribute.lower() == 'rtpmap' and separator:
+				parts = value.split()
+				if len(parts) == 2:
+					try:
+						payload_type = int(parts[0])
+						codec_parts = parts[1].split('/')
+						if payload_type <= 127 and len(codec_parts) >= 2:
+							self.rtp_maps[payload_type] = [
+								codec_parts[0].upper(),
+								int(codec_parts[1]),
+								1,
+							]
+					except ValueError:
+						return
+		elif header == 'v':
+			try:
+				self.body[header] = int(data)
+			except ValueError:
+				return
 		else:
 			self.body[header] = data
 
@@ -289,6 +329,12 @@ class IPPhone:
 		self.sip_send_port: int = proxy_port
 		self.RTPCompatibleVersions = [2]
 		self.rtp_prefered = [PCMU, EVENT]  # prefered codec, set to PCMU.
+		self.rtp_audio_payload = PCMU
+		self.rtp_audio_codec = 'PCMU'
+		self.rtp_event_payload = None
+		self.rtp_event_supported = set()
+		self.rtp_event_seen = set()
+		self.sdp_answer = False
 		self.rtp_local_ip: str = self.phone_ip
 		self.rtp_local_port: int = self.rtp_port_low
 		self.dtmf: str = ''
@@ -302,6 +348,7 @@ class IPPhone:
 		self.register_expires = 0
 		self.reregister_timer = 0
 		self.register_call_id = ''
+		self.register_423_retried = False
 		self.register_my_tag: str = ''
 		self.register_other_tag: str = ''
 		self.request_counter = 0
@@ -309,6 +356,7 @@ class IPPhone:
 		self.answer_timer = 0
 		self.retry = 0
 		self.call_id: str = ''
+		self.stale_invite = None
 		self.line_cid: str = ''
 		self.ip_cid: str = ''
 		self.other_user: str = ''
@@ -323,7 +371,6 @@ class IPPhone:
 		self.qop = None
 		self.nonce_count: str = '0'
 		self.cnonce = None
-		self.uri = f'sip:{self.username}@{self.domain}'
 		self.urn_uuid = uuid.uuid4()  # can be deleted when not using
 		self.rinstance = self.gen_rinstance()  # can be deleted when not using
 
@@ -367,6 +414,7 @@ class IPPhone:
 		self.sip_send(self.build_register_req())
 
 	def call(self, line_cid: str, other_user: str) -> None:
+		self.sdp_answer = False
 		self.line_cid = line_cid
 		self.other_contact = self.other_user = other_user
 		self.call_id = self.gen_call_id()
@@ -379,7 +427,11 @@ class IPPhone:
 		self.sip_send(self.build_req('INVITE'))
 
 	def answer(self) -> None:
-		self.create_rtp_clients()
+		if not self.create_rtp_clients():
+			self.sip_send(self.build_resp(SS_NOT_ACCEPTABLE_HERE))
+			self.delete_call()
+			return
+		self.sdp_answer = True
 		self.response_timer = time.time() + common.RESPONSE_TIMEOUT
 		self.sip_send(self.build_resp(SS_OK))
 
@@ -396,10 +448,14 @@ class IPPhone:
 			self.delete_call()
 
 	def delete_call(self) -> None:
+		if self.call_id and self.state in (common.PS_CANCELING, common.PS_DELETING):
+			self.stale_invite = (self.call_id, self.other_contact, self.other_user, self.line_cid,
+				self.ip_cid, self.my_tag, self.other_tag, self.request_counter, self.branch)
 		self.response_timer = 0
 		self.answer_timer = 0
 		self.retry = 0
 		self.rtp_stop()
+		self.sdp_answer = False
 		self.state = common.PS_IDLE
 		self.call_id = ''
 		self.line_cid = ''
@@ -416,7 +472,9 @@ class IPPhone:
 			if (self.response_timer != 0):
 				if (time.time() > self.response_timer):  # not responded request, timed out
 					self.response_timer = 0
-					if (self.call_id != ''):
+					if self.state in (common.PS_CANCELING, common.PS_HANGINGUP, common.PS_DELETING):
+						self.delete_call()
+					elif self.state == common.PS_DIALING:
 						self.hangup()
 			if (self.answer_timer != 0):
 				if (time.time() > self.answer_timer):  # initiated call could not completed, answer timed out
@@ -425,7 +483,7 @@ class IPPhone:
 			if (self.reregister_timer != 0):  # reregister
 				if (time.time() > self.reregister_timer):
 					self.reregister_timer = 0
-					self.register(common.REGISTER_EXPIRES)
+					self.register(self.register_expires)
 			return
 		if (msg.version not in SIPCompatibleVersions):
 			common.error(f':ip_phone.handler: Error! SIP Message Version {msg.version} not compatible:\r\n')
@@ -436,20 +494,29 @@ class IPPhone:
 				return
 		call_id = msg.headers['Call-ID']
 		if (call_id == self.register_call_id):  # SIP REGISTER handling 
+			if (msg.msg_type == SIP_RESPONSE and isinstance(msg.status, int) and 100 <= msg.status < 200):
+				# A provisional response does not complete REGISTER; keep its bounded timer.
+				return
 			self.register_timer = 0
-			self.register_other_tag = msg.headers['To']['tag']
+			self.register_other_tag = msg.headers.get('To', {}).get('tag', '')
 			if (msg.status == SS_OK):
 				if (self.register_expires != 0):
 					if (self.state == common.PS_REGISTERING):  # only when registering, do not change while reregistering
 						self.state = common.PS_IDLE
-					self.reregister_timer = time.time() + common.REGISTER_EXPIRES - 5
+					self.reregister_timer = time.time() + max(1, self.register_expires - 5)
 				else:
 					self.inactivate()
 			elif (msg.status == SS_UNAUTHORIZED):   # Unauthorized, likely due to being password protected.
 				if (self.register_counter < self.register_retry):
+					realm = msg.authentication.get('realm')
+					nonce = msg.authentication.get('nonce')
+					if not realm or not nonce:
+						common.error(':ip_phone.handler: REGISTER 401 missing Digest realm or nonce.')
+						self.inactivate()
+						return
 					self.auth_cause = msg.status
-					self.realm = msg.authentication['realm']
-					self.nonce = msg.authentication['nonce']
+					self.realm = realm
+					self.nonce = nonce
 					if ('qop' in msg.authentication):
 						self.qop = msg.authentication['qop']
 					if ('opaque' in msg.authentication):
@@ -465,15 +532,47 @@ class IPPhone:
 			elif (msg.status == SS_CALL_OR_TRANSACTION_DOESNT_EXIST):
 				common.error(f':ip_phone.handler: Error! Invalid SIP message content. Received SIP Status 481: Call/Transaction Does Not Exist')
 				self.inactivate()
+			elif msg.status == SS_INTERVAL_TOO_BRIEF:
+				minimum = msg.headers.get('Min-Expires')
+				if minimum and not self.register_423_retried and self.register_expires:
+					try:
+						self.register_expires = max(self.register_expires, int(minimum))
+						self.register_423_retried = True
+						self.register_timer = time.time() + common.RESPONSE_TIMEOUT
+						self.sip_send(self.build_register_req())
+					except ValueError:
+						self.inactivate()
+				else:
+					common.error(':ip_phone.handler: Registration rejected with SIP 423.')
+					self.inactivate()
 			else:
-				self.unhandled_SIP_message(':ip_phone.handler: REGISTER')
+				common.error(f':ip_phone.handler: Registration failed with SIP status {msg.status}.')
+				self.inactivate()
 			return
 		if (self.state == common.PS_INACTIVE):  # if not registered yet
 			return
 		self.msg = msg
 		if (call_id != self.call_id):  # unknown call
+			if (msg.msg_type == SIP_RESPONSE and msg.status == SS_OK and
+					msg.headers.get('CSeq', {}).get('method') == 'INVITE' and self.stale_invite and call_id == self.stale_invite[0]):
+				old = (self.call_id, self.other_contact, self.other_user, self.line_cid, self.ip_cid,
+					self.my_tag, self.other_tag, self.request_counter, self.branch, self.msg)
+				(self.call_id, self.other_contact, self.other_user, self.line_cid, self.ip_cid,
+					self.my_tag, self.other_tag, self.request_counter, self.branch) = self.stale_invite
+				self.msg = msg
+				self.other_tag = msg.headers.get('To', {}).get('tag', self.other_tag)
+				self.branch = self.gen_branch()
+				self.sip_send(self.build_req('ACK'))
+				self.sip_send(self.build_req('BYE'))
+				(self.call_id, self.other_contact, self.other_user, self.line_cid, self.ip_cid,
+					self.my_tag, self.other_tag, self.request_counter, self.branch, self.msg) = old
+				self.stale_invite = None
+				return
 			if (msg.method == 'INVITE'):
 				if (self.state == common.PS_IDLE):
+					if not common.ALLOW_PSTN_OUTBOUND:
+						self.sip_send(self.build_resp(SS_FORBIDDEN))
+						return
 					if ('Contact' in msg.headers):
 						first = msg.headers['Contact'].split('sip:')
 						second = first[1].split('>')
@@ -498,7 +597,14 @@ class IPPhone:
 			else:
 				self.unhandled_SIP_message(':ip_phone.handler: SIP_RESPONSE -Unknown call-')
 			return
-		self.response_timer = 0  # got a message
+		response_method = msg.headers.get('CSeq', {}).get('method', '') if msg.msg_type == SIP_RESPONSE else ''
+		if msg.msg_type != SIP_RESPONSE or (
+			(self.state == common.PS_DIALING and response_method == 'INVITE' and msg.status < 200) or
+			(msg.status >= 200 and self.state == common.PS_HANGINGUP and response_method == 'BYE') or
+			(msg.status >= 200 and self.state in (common.PS_CANCELING, common.PS_DELETING) and response_method in ('CANCEL', 'INVITE')) or
+			(msg.status >= 200 and self.state == common.PS_DIALING and response_method == 'INVITE')
+		):
+			self.response_timer = 0
 		if ('Contact' in msg.headers):
 			first = msg.headers['Contact'].split('sip:')
 			second = first[1].split('>')
@@ -520,9 +626,13 @@ class IPPhone:
 					self.sip_send(self.build_resp(SS_OK))  # OK for CANCEL
 					self.sip_send(self.build_resp(SS_REQUEST_TERMINATED))  # REQUEST_TERMINATED for INVITE
 					self.state = common.PS_CANCELING
+					self.response_timer = time.time() + common.RESPONSE_TIMEOUT
 			elif (msg.method == 'ACK'):
 				if (self.state == common.PS_RINGING):
-					self.rtp_start()
+					if not self.rtp_start():
+						self.sip_send(self.build_req('BYE'))
+						self.delete_call()
+						return
 					if (common.IP_PHONE_CID_IS_NUMBER):
 						li = len(self.ip_cid)
 						if (li > 0):
@@ -541,32 +651,59 @@ class IPPhone:
 		else:  # SIP_RESPONSE
 			self.other_tag = msg.headers['To']['tag']
 			if (msg.status == SS_OK):
-				if (self.state == common.PS_DIALING):
-					self.answer_timer = 0
-					self.create_rtp_clients()
+				response_method = msg.headers.get('CSeq', {}).get('method', '')
+				if response_method == 'CANCEL':
+					# CANCEL itself has no ACK; continue waiting for INVITE final response.
+					if self.state == common.PS_CANCELING:
+						self.response_timer = time.time() + common.RESPONSE_TIMEOUT
+					return
+				if response_method == 'BYE':
+					self.delete_call()
+					return
+				if response_method == 'INVITE' and self.state in (common.PS_CANCELING, common.PS_DELETING):
 					self.branch = self.gen_branch()
 					self.sip_send(self.build_req('ACK'))
-					self.rtp_start()
+					self.sip_send(self.build_req('BYE'))
+					self.delete_call()
+					return
+				if (self.state == common.PS_DIALING) and response_method == 'INVITE':
+					self.answer_timer = 0
+					if not self.create_rtp_clients():
+						self.sip_send(self.build_req('ACK'))
+						self.sip_send(self.build_req('BYE'))
+						self.delete_call()
+						return
+					self.branch = self.gen_branch()
+					self.sip_send(self.build_req('ACK'))
+					if not self.rtp_start():
+						self.sip_send(self.build_req('BYE'))
+						self.delete_call()
+						return
 					self.state = common.PS_CONNECTED
-				elif (self.state == common.PS_HANGINGUP):
+				elif (self.state == common.PS_HANGINGUP) and response_method == 'BYE':
 					self.delete_call()
 				elif (self.state == common.PS_CANCELING):
-					self.response_timer = time.time() + common.RESPONSE_TIMEOUT
-					self.state = common.PS_DELETING
-				elif (self.state == common.PS_DELETING):  # needs to wait got two responses: SS_OK and SS_REQUEST_TERMINATED
+					self.sip_send(self.build_req('ACK'))
+					self.sip_send(self.build_req('BYE'))
 					self.delete_call()
-			elif ((msg.status == SS_UNAUTHORIZED) or (msg.status == SS_FORBIDDEN) or (msg.status == SS_PROXY_AUTHENTICATION_REQUIRED)):
-				if (self.state == common.PS_DIALING):
-					if (self.request_counter < self.retry):
+				elif (self.state == common.PS_DELETING):  # needs to wait got two responses: SS_OK and SS_REQUEST_TERMINATED
+					self.sip_send(self.build_req('ACK'))
+					self.sip_send(self.build_req('BYE'))
+					self.delete_call()
+				elif self.state == common.PS_CONNECTED and response_method == 'INVITE':
+					# Proxies may retransmit a 2xx until they receive ACK.
+					self.branch = self.gen_branch()
+					self.sip_send(self.build_req('ACK'))
+			elif msg.status in (SS_UNAUTHORIZED, SS_FORBIDDEN, SS_PROXY_AUTHENTICATION_REQUIRED):
+				if self.state == common.PS_DIALING and response_method == 'INVITE':
+					self.sip_send(self.build_req('ACK'))  # acknowledge the original INVITE transaction
+					if (msg.status != SS_FORBIDDEN and self.request_counter < self.retry
+							and msg.authentication.get('realm') and msg.authentication.get('nonce')):
 						self.auth_cause = msg.status
 						self.realm = msg.authentication['realm']
 						self.nonce = msg.authentication['nonce']
-						if ('qop' in msg.authentication):
-							self.qop = msg.authentication['qop']
-						if ('opaque' in msg.authentication):
-							self.opaque = msg.authentication['opaque']
-						if (msg.status == SS_PROXY_AUTHENTICATION_REQUIRED):
-							self.sip_send(self.build_req('ACK'))
+						self.qop = msg.authentication.get('qop')
+						self.opaque = msg.authentication.get('opaque')
 						self.response_timer = time.time() + common.RESPONSE_TIMEOUT
 						self.sip_send(self.build_req('INVITE'))
 					else:
@@ -579,9 +716,8 @@ class IPPhone:
 				self.delete_call()
 			elif (msg.status == SS_REQUEST_TERMINATED):
 				if (self.state == common.PS_CANCELING):
-					self.response_timer = time.time() + common.RESPONSE_TIMEOUT
-					self.state = common.PS_DELETING
 					self.sip_send(self.build_req('ACK'))
+					self.delete_call()
 				elif (self.state == common.PS_DELETING):  # needs to wait got two responses: SS_OK and SS_REQUEST_TERMINATED
 					self.sip_send(self.build_req('ACK'))
 					self.delete_call()
@@ -596,6 +732,11 @@ class IPPhone:
 			elif (msg.status == SS_SERVICE_UNAVAILABLE):  # not checking call_id, because may already be disconnected and deleted
 				common.error(f':ip_phone.handler: Error! VoIP Service Unavailable!')
 				self.delete_call()
+			elif msg.status >= 300 and self.state in (common.PS_HANGINGUP, common.PS_CANCELING, common.PS_DELETING):
+				common.error(f':ip_phone.handler: teardown transaction failed with SIP status {msg.status}; clearing local dialog.')
+				if msg.headers.get('CSeq', {}).get('method') == 'INVITE':
+					self.sip_send(self.build_req('ACK'))
+				self.delete_call()
 			else:
 				self.unhandled_SIP_message(':ip_phone.handler: SIP_RESPONSE')
 
@@ -607,7 +748,8 @@ class IPPhone:
 		self.register_my_tag = self.gen_tag()
 		self.register_other_tag = ''
 		self.register_counter += 1
-		req = f'REGISTER sip:{self.domain} SIP/2.0\r\n'
+		request_uri = f'sip:{self.domain}'
+		req = f'REGISTER {request_uri} SIP/2.0\r\n'
 		req += f'Via: SIP/2.0/UDP {self.phone_ip}:{self.phone_port};branch={self.reg_branch}\r\n'
 		req += f'From: <sip:{self.username}@{self.domain}>;tag={self.register_my_tag}\r\n'
 		req += f'To: <sip:{self.username}@{self.domain}>'
@@ -621,14 +763,14 @@ class IPPhone:
 		req += f'Expires: {self.register_expires}\r\n'
 		req += f'User-Agent: pstnxsip 1.0 v1.0\r\n'
 		if (self.realm != None):
-			req += f'Authorization: Digest realm="{self.realm}", nonce="{self.nonce}", algorithm=MD5, username="{self.username}", uri="{self.uri}", '
+			req += f'Authorization: Digest realm="{self.realm}", nonce="{self.nonce}", algorithm=MD5, username="{self.username}", uri="{request_uri}", '
 			if (self.qop != None):
 				self.nonce_count = f'{(int(self.nonce_count, 16) + 1):0>8x}'
 				self.cnonce = self.gen_cnonce()
 				req += f'nc={self.nonce_count}, cnonce="{self.cnonce}", qop={self.qop}, '
 			if (self.opaque != None):
 				req += f'opaque="{self.opaque}", '
-			req += f'response="{self.build_authorization_resp("REGISTER")}"\r\n'
+			req += f'response="{self.build_authorization_resp("REGISTER", request_uri)}"\r\n'
 		req += f'Allow: {(", ".join(SIPCompatibleMethods))}\r\n'
 		req += 'Content-Length: 0\r\n\r\n'
 		return req.encode('utf8')
@@ -637,14 +779,16 @@ class IPPhone:
 		if ((req_type == 'BYE') or (req_type == 'INVITE')):
 			self.branch = self.gen_branch()
 			self.request_counter += 1
-		if (req_type == 'CANCEL'):
-			self.other_tag = ''
 		body = ''
 		if (req_type == 'INVITE'):
 			self.other_tag = ''
 			body = self.build_sdp_body()
 		b = len(body)
-		req = f'{req_type} sip:{self.other_contact} SIP/2.0\r\n'
+		transaction_ack = (req_type == 'ACK' and self.msg is not None and
+			self.msg.msg_type == SIP_RESPONSE and self.msg.status >= 300)
+		target = self.other_user if req_type in ('INVITE', 'CANCEL') or transaction_ack else self.other_contact
+		request_uri = f'sip:{target}'
+		req = f'{req_type} {request_uri} SIP/2.0\r\n'
 		req += f'Via: SIP/2.0/UDP {self.phone_ip}:{self.phone_port};branch={self.branch}\r\n'
 		if (self.msg != None):
 			req += self.build_route()
@@ -659,7 +803,7 @@ class IPPhone:
 			req += f'"{self.line_cid}" '
 		req += f'<sip:{self.username}@{self.domain}>;tag={self.my_tag}\r\n'
 		req += f'To: <sip:{self.other_user}>'
-		if (self.other_tag != ''):
+		if self.other_tag and req_type != 'CANCEL':
 			req += f';tag={self.other_tag}'
 		req += f'\r\n'
 		req += f'Call-ID: {self.call_id}\r\n'
@@ -669,14 +813,14 @@ class IPPhone:
 			if (self.realm != None):
 				if (self.auth_cause == SS_PROXY_AUTHENTICATION_REQUIRED):
 					req += 'Proxy-'
-				req += f'Authorization: Digest realm="{self.realm}", nonce="{self.nonce}", algorithm=MD5, username="{self.username}", uri="{self.uri}", '
+				req += f'Authorization: Digest realm="{self.realm}", nonce="{self.nonce}", algorithm=MD5, username="{self.username}", uri="{request_uri}", '
 				if (self.qop != None):
 					self.nonce_count = f'{(int(self.nonce_count, 16) + 1):0>8x}'
 					self.cnonce = self.gen_cnonce()
 					req += f'nc={self.nonce_count}, cnonce="{self.cnonce}", qop={self.qop}, '
 				if (self.opaque != None):
 					req += f'opaque="{self.opaque}", '
-				req += f'response="{self.build_authorization_resp("INVITE")}"\r\n'
+				req += f'response="{self.build_authorization_resp("INVITE", request_uri)}"\r\n'
 			req += f'Allow: {(", ".join(SIPCompatibleMethods))}\r\n'
 		if (b == 0):
 			req += f'Content-Length: 0\r\n\r\n'
@@ -705,7 +849,8 @@ class IPPhone:
 		if (self.msg.headers["Call-ID"] == self.call_id):
 			resp += f';tag={self.my_tag}\r\n'
 		else:
-			resp += f';tag={self.msg.headers["To"]["tag"]}\r\n'
+			remote_to_tag = self.msg.headers["To"]["tag"] or self.gen_tag()
+			resp += f';tag={remote_to_tag}\r\n'
 		resp += f'Call-ID: {self.msg.headers["Call-ID"]}\r\n'
 		resp += f'CSeq: {self.msg.headers["CSeq"]["check"]} '
 		if (resp_code == SS_REQUEST_TERMINATED):
@@ -769,11 +914,15 @@ class IPPhone:
 		body += f'c=IN IP4 {self.phone_ip}\r\n'
 		body += 't=0 0\r\n'
 		body += f'm=audio {self.rtp_local_port} RTP/AVP'
-		for c in self.rtp_prefered:
+		payloads = ([self.rtp_audio_payload] + ([self.rtp_event_payload] if self.rtp_event_payload is not None else [])) if self.sdp_answer else [PCMU, PCMA, EVENT]
+		for c in payloads:
 			body += f' {c}'
 		body += '\r\n'
-		for c in self.rtp_prefered:
-			body += f'a=rtpmap:{c} {rtp_maps[c][0]}/{rtp_maps[c][1]}\r\n'
+		maps = getattr(self.msg, 'rtp_maps', rtp_maps) if self.sdp_answer else rtp_maps
+		for c in payloads:
+			mapping = maps.get(c, rtp_maps.get(c))
+			if mapping:
+				body += f'a=rtpmap:{c} {mapping[0]}/{mapping[1]}\r\n'
 			if (c == EVENT):
 				body += f'a=fmtp:{c} 0-15\r\n'
 		body += 'a=maxptime:150\r\n'
@@ -798,10 +947,10 @@ class IPPhone:
 		branchid = uuid.uuid4().hex[: length - 7]
 		return f'z9hG4bK{branchid}'
 
-	def build_authorization_resp(self, method: str) -> bytes:
+	def build_authorization_resp(self, method: str, request_uri: str) -> str:
 		HA1 = f'{self.username}:{self.realm}:{self.password}'.encode('utf8')
 		HA1 = hashlib.md5(HA1).hexdigest()
-		HA2 = f'{method}:{self.uri}'.encode('utf8')
+		HA2 = f'{method}:{request_uri}'.encode('utf8')
 		HA2 = hashlib.md5(HA2).hexdigest()
 		if (self.qop == 'auth'):
 			resp = f'{HA1}:{self.nonce}:{self.nonce_count}:{self.cnonce}:{self.qop}:{HA2}'.encode('utf8')
@@ -841,20 +990,67 @@ class IPPhone:
 	def request_port(self) -> int:
 		return random.randint(self.rtp_port_low, self.rtp_port_high)
 
-	def create_rtp_clients(self) -> None:
-		codecs = {}
-		for x in self.msg.body['m']['methods']:
-			if (int(x) in self.rtp_prefered):
-				codecs[x] = rtp_maps[int(x)]
+	def create_rtp_clients(self) -> bool:
+		try:
+			media = self.msg.body['m']
+			address = self.msg.body.get('c', {}).get('address')
+			if not address or not media['port'] or media['port'] in (0, '0'):
+				return False
+			offered = [int(item) for item in media['methods']]
+		except (AttributeError, KeyError, TypeError, ValueError):
+			common.error(':ip_phone.create_rtp_clients: invalid or missing SDP audio media.')
+			return False
+		maps = getattr(self.msg, 'rtp_maps', rtp_maps)
+		audio_choice = None
+		for preferred_name in ('PCMU', 'PCMA'):
+			for payload in offered:
+				codec = maps.get(payload)
+				if codec and codec[0].upper() == preferred_name and len(codec) >= 2 and codec[1] == common.SAMPLE_FREQ:
+					audio_choice = payload
+					break
+			if audio_choice is not None:
 				break
-		if (codecs == {}):
-			common.error(f':ip_phone.create_rtp_clients: Error! No compatible codec found for call.')
-			return
-		self.rtp_remote_ip = self.msg.body['c']['address']
-		self.rtp_remote_port = self.msg.body['m']['port']
-		self.rtp_outSequence = random.randint(1, 100)
-		self.rtp_outTimestamp = random.randint(1, 10000)
+		if audio_choice is None:
+			common.error(':ip_phone.create_rtp_clients: no compatible audio codec.')
+			self.rtp_active = False
+			return False
+		event_payload = None
+		event_supported = set()
+		for payload in offered:
+			mapping = maps.get(payload)
+			if mapping and mapping[0].lower() == 'telephone-event':
+				event_payload = payload
+				attrs = self.msg.body.get('a', [])
+				for attr in attrs:
+					if attr['attribute'].lower() == 'fmtp' and attr['value']:
+						fmt = attr['value'].split(None, 1)
+						if len(fmt) == 2 and fmt[0] == str(payload):
+							for part in fmt[1].split(','):
+								if '-' in part:
+									lo, hi = part.split('-', 1)
+									try:
+										event_supported.update(range(int(lo), int(hi) + 1))
+									except ValueError:
+										pass
+								else:
+									try:
+										event_supported.add(int(part))
+									except ValueError:
+										pass
+						break
+				break
+		self.rtp_remote_ip = address
+		self.rtp_remote_port = int(media['port'])
+		self.rtp_audio_payload = audio_choice
+		self.rtp_audio_codec = maps[audio_choice][0].upper()
+		self.rtp_prefered = [audio_choice] + ([event_payload] if event_payload is not None else [])
+		self.rtp_event_payload = event_payload
+		self.rtp_event_supported = event_supported or set(range(16)) if event_payload is not None else set()
+		self.rtp_event_seen.clear()
+		self.rtp_outSequence = random.randint(1, 65534)
+		self.rtp_outTimestamp = random.randint(1, 0xFFFFFFFF)
 		self.rtp_outSSRC = random.randint(1000, 65530)
+		return True
 
 	def byte_to_bits(self, byte: bytes) -> str:
 		nbyte = bin(ord(byte)).lstrip('-0b')
@@ -872,10 +1068,18 @@ class IPPhone:
 	def rtp_start(self) -> None:
 		if (self.rtp_active):
 			self.rtp_stop()
-		self.rtp_sckt = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-		self.rtp_sckt.bind((self.rtp_local_ip, self.rtp_local_port))
-		self.rtp_sckt.setblocking(False)
-		self.rtp_active = True
+		try:
+			self.rtp_sckt = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+			self.rtp_sckt.bind((self.rtp_local_ip, self.rtp_local_port))
+			self.rtp_sckt.setblocking(False)
+			self.rtp_active = True
+			return True
+		except OSError as error:
+			common.error(f':ip_phone.rtp_start: unable to bind RTP socket: {error}')
+			if hasattr(self, 'rtp_sckt'):
+				self.rtp_sckt.close()
+			self.rtp_active = False
+			return False
 
 	def rtp_stop(self) -> None:
 		if (self.rtp_active):
@@ -893,71 +1097,63 @@ class IPPhone:
 		if (ready == []):
 			return data
 		packet = self.rtp_sckt.recv(length)
-		if (len(packet) != 0):  # parse RTP packet
-			f_byte = self.byte_to_bits(packet[0:1])
-			version = int(f_byte[0:2], 2)
-			if (version not in self.RTPCompatibleVersions):
-				return data
-			padding = bool(int(f_byte[2], 2))
-			extension = bool(int(f_byte[3], 2))
-			CC = int(f_byte[4:], 2)
-			s_byte = self.byte_to_bits(packet[1:2])
-			marker = bool(int(s_byte[0], 2))
-			pt = int(s_byte[1:], 2)
-			if (pt not in rtp_maps):
-				return data
-			sequence = self.add_bytes(packet[2:4])
-			timestamp = self.add_bytes(packet[4:8])
-			SSRC = self.add_bytes(packet[8:12])
-			CSRC = []
-			i = 12
-			for x in range(CC):
-				CSRC.append(packet[i : i + 4])
-				i += 4
-			payload = packet[i:]
-			if (pt == PCMU):
-				data = audioop.ulaw2lin(payload, 1)
-				data = audioop.bias(data, 1, 128)
-				return data
-			elif (pt == PCMA):
-				data = audioop.alaw2lin(payload, 1)
-				data = audioop.bias(data, 1, 128)
-				return data
-			else:
-				if (marker):
-					key = common.DTMF_DIGITS
-					self.dtmf += key[payload[0]]  # add last dialed key
+		parsed = parse_rtp_packet(packet)
+		if parsed is not None:
+			pt, marker, payload = parsed
+			if pt == self.rtp_audio_payload and payload:
+				if (self.rtp_audio_codec == 'PCMU'):
+					data = audioop.ulaw2lin(payload, 1)
+					data = audioop.bias(data, 1, 128)
+					return data
+				elif (self.rtp_audio_codec == 'PCMA'):
+					data = audioop.alaw2lin(payload, 1)
+					data = audioop.bias(data, 1, 128)
+					return data
+			elif pt == self.rtp_event_payload and len(payload) >= 4:
+				event = payload[0]
+				if event < len(common.DTMF_DIGITS) and event in self.rtp_event_supported:
+					identity = (event, int.from_bytes(packet[4:8], 'big'))
+					if payload[1] & 0x80 and identity not in self.rtp_event_seen:
+						self.rtp_event_seen.add(identity)
+						if len(self.dtmf) < 64:
+							self.dtmf += common.DTMF_DIGITS[event]
+						if len(self.rtp_event_seen) > 128:
+							self.rtp_event_seen.clear()
 		return data
 
 	def write_audio(self, payload: bytes) -> None:  #RTP Send
 		if (not self.rtp_active):  # if RTP is not active
 			return
-		pl = len(payload)
-		if (pl > RTP_PACKET_MAX_SIZE):
+		chunk_size = common.RTP_LEN
+		if chunk_size <= 0:
 			return
-		if (self.rtp_prefered[0] == PCMU):
-			payload = audioop.bias(payload, 1, -128)
-			payload = audioop.lin2ulaw(payload, 1)
-		elif (self.rtp_prefered[0] == PCMA):
-			payload = audioop.bias(payload, 1, -128)
-			payload = audioop.lin2alaw(payload, 1)
-		else:
+		if self.rtp_audio_codec not in ('PCMU', 'PCMA'):
 			return
-		packet = b'\x80'
-		packet += chr(self.rtp_prefered[0]).encode('ascii')
-		packet += self.rtp_outSequence.to_bytes(2, byteorder='big')
-		packet += self.rtp_outTimestamp.to_bytes(4, byteorder='big')
-		packet += self.rtp_outSSRC.to_bytes(4, byteorder='big')
-		packet += payload
-		if (self.rtp_outSequence == 0xFFFF):
-			self.rtp_outSequence = 0
-		else:
-			self.rtp_outSequence += 1
-		if (self.rtp_outTimestamp > (0xFFFFFFFF - pl)):
-			self.rtp_outTimestamp = 0
-		else:
-			self.rtp_outTimestamp += pl
-		self.rtp_sckt.sendto(packet, (self.rtp_remote_ip, self.rtp_remote_port))
+		# Split before G.711 encoding so each RTP packet represents at most
+		# common.RTP_LEN 8 kHz samples. Send the final short chunk immediately;
+		# buffering it would add latency and dropping it would lose PCM samples.
+		# Preserve the historical empty-payload packet behavior as one zero-length
+		# RTP datagram, although the bridge normally calls this with audio bytes.
+		chunk_count = max(1, (len(payload) + chunk_size - 1) // chunk_size)
+		for index in range(chunk_count):
+			pcm_chunk = payload[index * chunk_size:(index + 1) * chunk_size]
+			if self.rtp_audio_codec == 'PCMU':
+				rtp_payload = audioop.lin2ulaw(audioop.bias(pcm_chunk, 1, -128), 1)
+			else:
+				rtp_payload = audioop.lin2alaw(audioop.bias(pcm_chunk, 1, -128), 1)
+			packet = b'\x80' + bytes([self.rtp_audio_payload & 0x7F])
+			packet += self.rtp_outSequence.to_bytes(2, byteorder='big')
+			packet += self.rtp_outTimestamp.to_bytes(4, byteorder='big')
+			packet += self.rtp_outSSRC.to_bytes(4, byteorder='big')
+			packet += rtp_payload
+			sent = self.rtp_sckt.sendto(packet, (self.rtp_remote_ip, self.rtp_remote_port))
+			if isinstance(sent, int) and sent != len(packet):
+				# UDP datagrams are atomic. Never retry only the tail as a new RTP
+				# packet; report an impossible short result and keep the next packet
+				# on the same sequence/timestamp position.
+				raise OSError(f'RTP datagram short send: {sent}/{len(packet)} bytes')
+			self.rtp_outSequence = (self.rtp_outSequence + 1) & 0xFFFF
+			self.rtp_outTimestamp = (self.rtp_outTimestamp + len(pcm_chunk)) & 0xFFFFFFFF
 
 	def read_dtmf(self) -> str:
 		if (self.rtp_active):
@@ -968,26 +1164,16 @@ class IPPhone:
 		return ''
 
 	def send_dtmf(self, dtmf: str) -> None:
-		if (not self.rtp_active):  # if RTP is not active
+		if not self.rtp_active or self.rtp_event_payload is None:
 			return
 		event = common.DTMF_DIGITS.find(dtmf)
-		if (event == -1):  # not found
+		if event < 0 or event not in self.rtp_event_supported:
 			return
-		packet = b'\x80'
-		packet += b'\xe5'  # set marker bit and dynamic payload (copied from asterisk)
-		packet += self.rtp_outSequence.to_bytes(2, byteorder='big')
-		packet += self.rtp_outTimestamp.to_bytes(4, byteorder='big')
-		packet += self.rtp_outSSRC.to_bytes(4, byteorder='big')
-		packet += bytes([event])  # pressed DTMF key
-		packet += b'\x0a'  # E and Rbits, volume (copied from asterisk)
-		packet += b'\x00'  # duration (copied from asterisk)
-		packet += b'\xa0'  # duration (copied from asterisk)
-		if (self.rtp_outSequence == 0xFFFF):
-			self.rtp_outSequence = 0
-		else:
-			self.rtp_outSequence += 1
-		if (self.rtp_outTimestamp == 0xFFFFFFFF):
-			self.rtp_outTimestamp = 0
-		else:
-			self.rtp_outTimestamp += 1
-		self.rtp_sckt.sendto(packet, (self.rtp_remote_ip, self.rtp_remote_port))
+		timestamp = self.rtp_outTimestamp
+		for index, end in enumerate((False, False, True)):
+			packet = b'\x80' + bytes([(0x80 if index == 0 else 0) | (self.rtp_event_payload & 0x7F)])
+			packet += self.rtp_outSequence.to_bytes(2, 'big') + timestamp.to_bytes(4, 'big') + self.rtp_outSSRC.to_bytes(4, 'big')
+			packet += bytes([event, 0x8A if end else 10]) + (2400).to_bytes(2, 'big')
+			self.rtp_sckt.sendto(packet, (self.rtp_remote_ip, self.rtp_remote_port))
+			self.rtp_outSequence = (self.rtp_outSequence + 1) & 0xFFFF
+		self.rtp_outTimestamp = (timestamp + 2400) & 0xFFFFFFFF

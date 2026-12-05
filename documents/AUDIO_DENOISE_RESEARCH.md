@@ -1,0 +1,30 @@
+# Analogue-to-iPad noise suppression research
+
+Scope: H168-383 RJ11 → RD02-D400 → pstnxsip (`8001`) → Asterisk → iPad (`1002`). The user reports continuous hiss in the iPad during silence. A one-minute call on release `642dcbfcddcc` did not reproduce the earlier disconnect. There is no verified noise measurement or controlled A/B result yet.
+
+## Existing implementations
+
+* [pstnxsip upstream](https://github.com/ebrooly/pstnxsip#known-issues) notes the modem's voice mode has no echo cancellation, mentions a disabled simple echo suppression method, and reports occasional noise attributed to modem transmit-buffer underruns. This is a report by the upstream project, not evidence that a particular mechanism causes this installation's continuous hiss. Its echo suppression is not a validated white-noise suppressor.
+* [Asterisk DENOISE](https://docs.asterisk.org/Asterisk_24_Documentation/API_Documentation/Dialplan_Functions/DENOISE/) is explicitly documented for noisy analogue lines. It is provided by `func_speex`; `rx` and `tx` are relative to the Asterisk channel on which the hook is installed.
+* [Asterisk func_speex source](https://github.com/asterisk/asterisk/blob/master/funcs/func_speex.c) calls Speex preprocessor functions for each audio frame, using the frame's sample rate and a separate state per channel direction. It sets denoise independently of AGC. Enabling the filter does not require choosing the Speex wire codec: it operates on Asterisk's decoded audio.
+* [Speex preprocessor documentation](https://www.speex.org/docs/manual/speex-manual/node7.html) describes denoising, AGC and VAD as different preprocessor functions. Noise suppression will not repair clipped input, packet loss, modem underruns, or iPad speaker noise, and may affect weak speech.
+* [FFmpeg afftdn](https://ffmpeg.org/ffmpeg-filters.html#afftdn) is an FFT-based denoiser supporting noise-floor tracking and noise sampling; it is a potential alternative, not an existing installation component or evidence of a real-time benefit here.
+* [RNNoise](https://github.com/xiph/rnnoise) is another real speech-denoising implementation, normally using 48 kHz audio; this bridge is 8 kHz. The required resampling, native library, frame buffering, CPU cost and latency have not been tested on this TS-466C and container.
+
+## Device-specific checks before deployment
+
+On 2026-11-20 the user ran read-only checks on `voice-lab`: `module show like func_speex` reported `func_speex.so` Running and `core show function DENOISE` returned the function documentation. This establishes module availability, not performance or real-call effectiveness. The NAS Asterisk version and actual endpoint media routing remain to be checked; the repository example has `direct_media=no`.
+
+For an inbound phone call the `from-fxo` caller channel is the bridge's `PJSIP/8001` leg; `Set(DENOISE(rx)=on)` there is expected to process audio received from that leg before reaching the iPad. For an outbound call, the `8001` leg is the called channel; a pre-dial `b(...)` handler can attach the same RX filter to that leg. Verify the channel direction on real calls. Do not apply both RX and TX indiscriminately, and do not enable AGC merely because it is in the same module.
+
+The one-direction configuration was packaged in release `f9cda44f1394`. On 2026-11-22 the user reported very poor intelligibility in both directions following the latest deployment; the exact deployed revision was not yet confirmed. For recovery and an A/B comparison, the local TS-466C dialplan now disables the newly introduced DENOISE hooks. The previous RD02 dial-tone event fix and PCM diagnostics remain in place. This is a testable mitigation, not proof that Speex caused the audio problem; call routing, RTP and hardware also need checking if it persists.
+
+Test with noise suppression off/on using repeatable silence and quiet/normal speech, ideally with earphones and both endpoints, while checking clipping, latency, DTMF and call duration. A fixed-energy noise gate or attenuation threshold is not equivalent to a speech denoiser and should not be selected from an unmeasured noise floor. Avoid changing TX/RX gain or codecs during the same comparison.
+
+Local code now contains temporary, aggregate-only pre-encoding PCM diagnostics for the TS-466C profile. They do not suppress noise, save audio or contain phone numbers. The aggregates cannot establish the frequency distribution, source of hiss, or an appropriate denoising strength on their own. They have not been deployed as of this note.
+
+## Observations after the NAS address change
+
+The user supplied active PBX dialplans showing no Speex `DENOISE` in `from-fxo` or `pstn-out`, and confirmed an initial ten-second silence followed by speech. Some raw unsigned 8-bit PCM windows show mean about 127.6–127.75, DC-removed RMS about 0.46–0.60 sample units and no exact-rail samples; other windows show 4–7 units RMS. This is compatible with low-order quantization or other line noise, but 5-second aggregate data do not identify the actual sound spectrum or independently identify the noise source. At the current scale 0.46–0.60 RMS corresponds to about -49 to -47 dBFS relative to 128 sample units; this is not a measured acoustic level. The current gateway selects unsigned 8-bit linear PCM and then converts to G.711, which cannot recover information already lost in the linear quantization step.
+
+The [NCID modem documentation](https://ncid.sourceforge.io/doc/NCID-UserManual.html) gives a real `AT+VSM=?` result from another `CX93001-EIS_V0.2013-V92` modem advertising `131` Mu-Law, `132` A-Law and `133` 14-bit PCM. The installed firmware is `CX93001-EIS_V0.2002-V92` / `F10574`; its actual capabilities and duplex behavior are unknown. Query its supported methods before considering a bounded, reversible G.711 experiment. Native companding is a candidate for avoiding the 8-bit linear intermediate; it is not evidence the audible hiss will disappear. Changing formats also requires correct DLE escaping, bidirectional codec conversion, RTP negotiation and per-call mode handling.
