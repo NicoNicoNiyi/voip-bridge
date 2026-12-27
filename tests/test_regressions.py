@@ -143,6 +143,8 @@ def make_line(state=common.PS_IDLE):
     modem_line.ring_generation = 0
     modem_line.voltage_probe_ring_generation = 0
     modem_line.voltage_idle_sample_count = 0
+    modem_line.voltage_idle_since = None
+    modem_line.voltage_call_seen = False
     modem_line.voltage_samples = []
     return modem_line
 
@@ -1026,6 +1028,13 @@ class VoltageDiagnosticTests(unittest.TestCase):
         modem_line.voltage_probe_ring_generation = modem_line.ring_generation
         modem_line._consume_line_events(response + b"\r\nOK\r\n")
 
+    def confirm_release(self, modem_line):
+        with patch.object(line.time, "monotonic", return_value=10.0):
+            self.finish_probe(modem_line, b"49.21")
+            self.finish_probe(modem_line, b"49.68")
+        with patch.object(line.time, "monotonic", return_value=11.0):
+            self.finish_probe(modem_line, b"49.68")
+
     def test_diagnostic_is_disabled_by_default_and_only_writes_during_ringing(self):
         modem_line = make_line(common.PS_IDLE)
         modem_line.handler()
@@ -1074,20 +1083,47 @@ class VoltageDiagnosticTests(unittest.TestCase):
             self.assertTrue(modem_line.voltage_samples)
             self.assertNotIn("13800138000", " ".join(str(call.args) for call in log.call_args_list))
 
-    def test_characterize_one_idle_sample_during_synthetic_ring_gap_releases_call(self):
+    def test_initial_idle_sample_during_ring_does_not_release_call(self):
         modem_line = make_line(common.PS_RINGING)
         modem_line.ring_counter = 1
         modem_line.ring_generation = 1
         modem_line.caller_id = "5550100"
         with self.enable_diagnostic(), patch.object(line.common, "error"):
             self.finish_probe(modem_line, b"49.68")
-            # This records current behavior only. A voltage sample in a real
-            # ring cadence gap must be correlated with the modem trace before
-            # concluding that this caused a field call to be released.
-            self.assertEqual(modem_line.state, common.PS_IDLE)
+            self.assertEqual(modem_line.state, common.PS_RINGING)
             self.assertFalse(modem_line.ring_suppressed)
-            self.assertEqual(modem_line.read_caller_id(), "")
-            self.assertEqual(modem_line.voltage_idle_sample_count, 0)
+            self.assertEqual(modem_line.read_caller_id(), "5550100")
+            self.assertEqual(modem_line.voltage_idle_sample_count, 1)
+
+    def test_release_requires_call_level_and_separated_idle_samples(self):
+        modem_line = make_line(common.PS_RINGING)
+        with self.enable_diagnostic(), patch.object(line.common, "error"):
+            with patch.object(line.time, "monotonic", return_value=10):
+                self.finish_probe(modem_line, b"49.68")
+                self.finish_probe(modem_line, b"49.21")
+                self.finish_probe(modem_line, b"49.68")
+            with patch.object(line.time, "monotonic", return_value=10.2):
+                self.finish_probe(modem_line, b"49.68")
+            self.assertEqual(modem_line.state, common.PS_RINGING)
+            with patch.object(line.time, "monotonic", return_value=11):
+                self.finish_probe(modem_line, b"1.40")
+                self.finish_probe(modem_line, b"49.68")
+            self.assertEqual(modem_line.state, common.PS_RINGING)
+            with patch.object(line.time, "monotonic", return_value=12):
+                self.finish_probe(modem_line, b"49.68")
+            self.assertEqual(modem_line.state, common.PS_IDLE)
+
+    def test_unobserved_short_call_requires_sustained_idle(self):
+        modem_line = make_line(common.PS_RINGING)
+        with self.enable_diagnostic(), patch.object(line.common, "error"):
+            with patch.object(line.time, "monotonic", return_value=10):
+                self.finish_probe(modem_line, b"49.68")
+            with patch.object(line.time, "monotonic", return_value=20):
+                self.finish_probe(modem_line, b"49.68")
+            self.assertEqual(modem_line.state, common.PS_RINGING)
+            with patch.object(line.time, "monotonic", return_value=55):
+                self.finish_probe(modem_line, b"49.68")
+            self.assertEqual(modem_line.state, common.PS_IDLE)
 
     def test_current_idle_sample_can_create_unknown_invite_then_cancel(self):
         pstnxsip = importlib.import_module("pstnxsip")
@@ -1131,7 +1167,7 @@ class VoltageDiagnosticTests(unittest.TestCase):
             # then complete a valid current-generation idle-voltage query.
             modem_line._consume_line_events(b"NMBR = 5550100\r\n")
             self.assertEqual(modem_line.read_caller_id(), "5550100")
-            self.finish_probe(modem_line, b"49.68")
+            self.confirm_release(modem_line)
             self.assertEqual(modem_line.state, common.PS_IDLE)
             self.assertEqual(modem_line.read_caller_id(), "")
 
@@ -1149,8 +1185,8 @@ class VoltageDiagnosticTests(unittest.TestCase):
                     modem_line = make_line(common.PS_RINGING)
                     log.reset_mock()
                     self.finish_probe(modem_line, value)
-                    self.assertEqual(modem_line.state, common.PS_IDLE)
-                    self.assertEqual(modem_line.voltage_idle_sample_count, 0)
+                    self.assertEqual(modem_line.state, common.PS_RINGING)
+                    self.assertEqual(modem_line.voltage_idle_sample_count, 1)
                     self.assertTrue(any("class=idle" in call.args[0] for call in log.call_args_list))
 
             for value in (b"49.529", b"49.831"):
@@ -1196,7 +1232,7 @@ class VoltageDiagnosticTests(unittest.TestCase):
         sip_phone = SimpleNamespace(state=common.PS_CONNECTED, hangup=Mock())
 
         with self.enable_diagnostic(), patch.object(line.common, "error"):
-            self.finish_probe(modem_line, b"49.68")
+            self.confirm_release(modem_line)
             self.assertEqual(modem_line.state, common.PS_IDLE)
             with patch.multiple(
                 bridge,
@@ -1414,7 +1450,7 @@ class VoltageDiagnosticTests(unittest.TestCase):
         self.assertTrue(modem_line.ring_suppressed)
 
         with self.enable_diagnostic(), patch.object(line.common, "error"):
-            self.finish_probe(modem_line, b"49.68")
+            self.confirm_release(modem_line)
             self.assertFalse(modem_line.ring_suppressed)
             modem_line._consume_line_events(b"RING\r\nNMBR = 5550102\r\n")
 

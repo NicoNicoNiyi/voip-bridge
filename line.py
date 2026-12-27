@@ -119,6 +119,8 @@ class Line:
 		self.ring_generation = 0
 		self.voltage_probe_ring_generation = 0
 		self.voltage_idle_sample_count = 0
+		self.voltage_idle_since = None
+		self.voltage_call_seen = False
 		self.voltage_samples = []
 
 	def start(self) -> bool:
@@ -137,6 +139,8 @@ class Line:
 		self.dle_pending = False
 		self.dtmf = ''
 		self.voltage_idle_sample_count = 0
+		self.voltage_idle_since = None
+		self.voltage_call_seen = False
 		self.serial_read_failures = 0
 		self.modem.reset_input_buffer()
 		self.modem.reset_output_buffer()
@@ -339,6 +343,9 @@ class Line:
 				now = time.time()
 				self.ring_generation += 1
 				self.voltage_idle_sample_count = 0
+				self.voltage_idle_since = None
+				if self.state == common.PS_IDLE and not self.ring_suppressed:
+					self.voltage_call_seen = False
 				if getattr(self, 'ring_suppressed', False):
 					self.ring_timer = now + RING_TIMEOUT
 					continue
@@ -429,6 +436,7 @@ class Line:
 		self.voltage_probe_value = None
 		if not success or value is None or timed_out or stale_ring_generation:
 			self.voltage_idle_sample_count = 0
+			self.voltage_idle_since = None
 			if timed_out:
 				common.error(':line.voltage: late AT-TRV terminal received; discarded stale sample and resynchronized.')
 			elif stale_ring_generation:
@@ -450,20 +458,45 @@ class Line:
 			(self.state == common.PS_IDLE and self.ring_suppressed))
 		if not can_confirm_idle:
 			self.voltage_idle_sample_count = 0
+			self.voltage_idle_since = None
 			return
-		if classification == 'idle':
-			self.voltage_idle_sample_count += 1
-			if self.voltage_idle_sample_count >= common.LINE_VOLTAGE_IDLE_CONFIRM_SAMPLES:
-				common.error(':line.voltage: idle voltage sample confirmed line release; clearing ring suppression.')
-				self.caller_id = ''
-				self.ring_counter = 0
-				self.ring_timer = 0
-				self.cid_requested = False
-				self.ring_suppressed = False
-				self.voltage_idle_sample_count = 0
-				self.state = common.PS_IDLE
-		else:
+		if classification != 'idle':
+			if classification == 'call':
+				self.voltage_call_seen = True
 			self.voltage_idle_sample_count = 0
+			self.voltage_idle_since = None
+			return
+
+		# A RING can precede the CPE's call-level voltage. An initial idle
+		# reading cannot establish release. Confirm a later return to idle.
+		now = time.monotonic()
+		if self.voltage_idle_since is None:
+			self.voltage_idle_since = now
+			self.voltage_idle_sample_count = 1
+			if self.voltage_call_seen:
+				self.voltage_probe_next = now + common.LINE_VOLTAGE_IDLE_CONFIRM_INTERVAL
+			return
+		if now - self.voltage_idle_since < common.LINE_VOLTAGE_IDLE_CONFIRM_INTERVAL:
+			return
+		self.voltage_idle_sample_count += 1
+		if self.voltage_call_seen:
+			self.voltage_probe_next = now + common.LINE_VOLTAGE_IDLE_CONFIRM_INTERVAL
+		elif now - self.voltage_idle_since < common.LINE_VOLTAGE_UNARMED_IDLE_SECONDS:
+			# A short call may end before a call-level sample is collected.
+			# Keep sampling at the normal rate until idle persists.
+			return
+		if self.voltage_idle_sample_count < common.LINE_VOLTAGE_IDLE_CONFIRM_SAMPLES:
+			return
+		common.error(':line.voltage: confirmed line release; clearing ring suppression.')
+		self.caller_id = ''
+		self.ring_counter = 0
+		self.ring_timer = 0
+		self.cid_requested = False
+		self.ring_suppressed = False
+		self.voltage_idle_sample_count = 0
+		self.voltage_idle_since = None
+		self.voltage_call_seen = False
+		self.state = common.PS_IDLE
 
 	def _service_voltage_diagnostic(self) -> None:
 		if not self._voltage_diagnostic_active() or self.voltage_probe_disabled:
